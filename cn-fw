@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""cn-fw: Manage Mainland China IPv4 nftables firewall and whitelist."""
+
+import ipaddress
+import os
+import subprocess
+import sys
+import tempfile
+
+MODE_FILE = "/etc/cn-firewall.mode"
+WHITELIST_FILE = "/etc/cn-firewall-whitelist.txt"
+CN_V4_FILE = "/etc/cn-firewall-v4.txt"
+NFT_CONF = "/etc/cn-firewall.nft"
+UPDATE_SCRIPT = "/usr/local/sbin/update-cn-firewall.sh"
+
+
+def normalize_cidr(value: str) -> str:
+    net = ipaddress.ip_network(value.strip(), strict=False)
+    if net.version != 4:
+        raise ValueError("Only IPv4 address or CIDR is supported")
+    return str(net)
+
+
+def read_mode() -> str:
+    if os.path.exists(MODE_FILE):
+        with open(MODE_FILE) as f:
+            mode = f.read().strip().lower()
+        if mode in ("block", "allow"):
+            return mode
+    return "block"
+
+
+def write_mode(mode: str) -> None:
+    with open(MODE_FILE, "w") as f:
+        f.write(mode + "\n")
+
+
+def read_whitelist() -> list[str]:
+    if not os.path.exists(WHITELIST_FILE):
+        return []
+    items = []
+    seen = set()
+    with open(WHITELIST_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            cidr = normalize_cidr(line)
+            if cidr not in seen:
+                seen.add(cidr)
+                items.append(cidr)
+    return items
+
+
+def write_whitelist(items: list[str]) -> None:
+    with open(WHITELIST_FILE, "w") as f:
+        for item in items:
+            f.write(item + "\n")
+
+
+def ensure_cn_v4() -> list[str]:
+    if not os.path.exists(CN_V4_FILE) or os.path.getsize(CN_V4_FILE) == 0:
+        raise RuntimeError(f"{CN_V4_FILE} not found or empty. Run: cn-fw update")
+    with open(CN_V4_FILE) as f:
+        nets = [
+            str(ipaddress.ip_network(line.strip(), strict=False))
+            for line in f
+            if line.strip() and not line.startswith("#")
+        ]
+    if not nets:
+        raise RuntimeError(f"{CN_V4_FILE} has no valid IPv4 networks.")
+    return nets
+
+
+def render_nft_conf(mode: str, whitelist: list[str], cn_v4: list[str]) -> str:
+    wl_elements = ""
+    if whitelist:
+        wl_elements = f"""
+        elements = {{
+            {", ".join(whitelist)}
+        }}"""
+
+    cn_rule = "        ip saddr @cn_v4 counter drop\n" if mode == "block" else ""
+
+    return f"""#!/usr/sbin/nft -f
+
+table inet cn_firewall
+delete table inet cn_firewall
+
+table inet cn_firewall {{
+    set cn_whitelist_v4 {{
+        type ipv4_addr
+        flags interval
+        auto-merge{wl_elements}
+    }}
+
+    set cn_v4 {{
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = {{
+            {", ".join(cn_v4)}
+        }}
+    }}
+
+    chain input {{
+        type filter hook input priority -10; policy accept;
+        iifname "lo" return
+        ct state established,related return
+        ip saddr @cn_whitelist_v4 counter return
+{cn_rule}    }}
+}}
+"""
+
+
+def apply_rules() -> None:
+    mode = read_mode()
+    whitelist = read_whitelist()
+    cn_v4 = ensure_cn_v4()
+    conf = render_nft_conf(mode, whitelist, cn_v4)
+
+    fd, tmp_path = tempfile.mkstemp(prefix="cn-firewall.", suffix=".nft")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(conf)
+        subprocess.run(["nft", "-c", "-f", tmp_path], check=True)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, NFT_CONF)
+        subprocess.run(["nft", "-f", NFT_CONF], check=True)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def cmd_status() -> None:
+    mode = read_mode()
+    whitelist = read_whitelist()
+    mode_desc = "BLOCKED (禁止大陆IP访问)" if mode == "block" else "ALLOWED (已打开大陆IP访问)"
+    print(f"Mainland China access: {mode_desc}")
+    print(f"Whitelist ({len(whitelist)}):")
+    if whitelist:
+        for item in whitelist:
+            print(f"  - {item}")
+    else:
+        print("  (empty)")
+    res = subprocess.run(
+        ["nft", "list", "chain", "inet", "cn_firewall", "input"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0:
+        print("\nActive input chain:")
+        print(res.stdout.strip())
+
+
+def print_help() -> None:
+    print("""Usage: cn-fw <command>
+
+Commands:
+  block | deny | off          禁止大陆 IP 访问 (白名单除外)
+  allow | open | on           打开大陆 IP 访问
+  status                      查看当前状态和白名单
+  whitelist add <ip|cidr>     添加大陆 IP/网段到白名单 (简写: wl add)
+  whitelist del <ip|cidr>     从白名单删除 IP/网段 (简写: wl del / rm)
+  whitelist list              查看白名单列表 (简写: wl list / ls)
+  update                      更新大陆 IP 库并重新应用当前规则
+  apply                       按当前配置重新应用防火墙规则
+""")
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("Error: cn-fw must be run as root.", file=sys.stderr)
+        return 1
+
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print_help()
+        return 0
+
+    cmd = args[0].lower()
+
+    if cmd in ("block", "deny", "off", "disable"):
+        write_mode("block")
+        apply_rules()
+        print("Mainland China access is now BLOCKED (whitelist still allowed).")
+        return 0
+
+    if cmd in ("allow", "open", "on", "enable"):
+        write_mode("allow")
+        apply_rules()
+        print("Mainland China access is now ALLOWED.")
+        return 0
+
+    if cmd == "apply":
+        apply_rules()
+        print("Applied firewall rules.")
+        return 0
+
+    if cmd == "status":
+        cmd_status()
+        return 0
+
+    if cmd == "update":
+        subprocess.run([UPDATE_SCRIPT], check=True)
+        return 0
+
+    if cmd in ("whitelist", "wl"):
+        if len(args) < 2:
+            print("Error: missing whitelist subcommand (add/del/list)", file=sys.stderr)
+            return 1
+        sub = args[1].lower()
+        if sub in ("list", "ls"):
+            wl = read_whitelist()
+            if not wl:
+                print("Whitelist is empty.")
+            else:
+                for item in wl:
+                    print(item)
+            return 0
+        if sub == "add":
+            if len(args) < 3:
+                print("Error: missing IP or CIDR", file=sys.stderr)
+                return 1
+            try:
+                cidr = normalize_cidr(args[2])
+            except ValueError as e:
+                print(f"Invalid IP/CIDR: {e}", file=sys.stderr)
+                return 1
+            wl = read_whitelist()
+            if cidr in wl:
+                print(f"Already in whitelist: {cidr}")
+                return 0
+            wl.append(cidr)
+            write_whitelist(wl)
+            apply_rules()
+            print(f"Added to whitelist: {cidr}")
+            return 0
+        if sub in ("del", "rm", "remove", "delete"):
+            if len(args) < 3:
+                print("Error: missing IP or CIDR", file=sys.stderr)
+                return 1
+            try:
+                cidr = normalize_cidr(args[2])
+            except ValueError as e:
+                print(f"Invalid IP/CIDR: {e}", file=sys.stderr)
+                return 1
+            wl = read_whitelist()
+            if cidr not in wl:
+                print(f"Not found in whitelist: {cidr}")
+                return 1
+            wl = [x for x in wl if x != cidr]
+            write_whitelist(wl)
+            apply_rules()
+            print(f"Removed from whitelist: {cidr}")
+            return 0
+        print(f"Unknown whitelist subcommand: {sub}", file=sys.stderr)
+        return 1
+
+    print(f"Unknown command: {cmd}", file=sys.stderr)
+    print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
