@@ -8,7 +8,7 @@
 - **同时覆盖宿主机与 Docker 转发流量**：在 `table inet cn_firewall` 中同时挂载 `input` 和 `forward` 链（`priority -10`），可拦截访问宿主机及 Docker 映射端口的大陆 IPv4 新连接，且不破坏系统已有的 `ufw`、`firewalld`、`docker` 规则。
 - **大陆 IP 白名单**：支持添加和删除单个 IP 或 CIDR 网段（`cn-fw whitelist add/del`），白名单优先级高于拦截规则。
 - **开机自启与持久化**：自动注册 `cn-firewall.service` systemd 服务（在 `nftables.service` / `firewalld.service` / `ufw.service` 之后加载），重启后自动保持拦截/放行状态及白名单。
-- **一键更新 IP 库**：通过 `cn-fw update` 从 `ipdeny.com` 拉取最新大陆 IPv4 聚合网段，更新后自动保留当前开关状态和白名单（如需定时自动更新，可自行配置 `cron` 或 `systemd timer`）。
+- **多源自动回退更新 IP 库**：通过 `cn-fw update` 拉取最新大陆 IPv4 网段，默认依次尝试 `ipdeny.com`、`17mon/china_ip_list`、`ispip.clang.cn`（也可通过环境变量 `CN_V4_URL` 指定自定义源），更新后自动保留当前开关状态和白名单（如需定时自动更新，可自行配置 `cron` 或 `systemd timer`）。
 
 > 注意：本工具仅处理 **IPv4** 流量；如服务器开启了 IPv6，请额外配置 IPv6 访问策略。
 
@@ -64,6 +64,9 @@ sudo cn-fw whitelist list
 
 ```bash
 sudo cn-fw update
+
+# 或指定自定义数据源
+sudo CN_V4_URL="https://ispip.clang.cn/all_cn_cidr.txt" cn-fw update
 ```
 
 ## 配置文件说明
