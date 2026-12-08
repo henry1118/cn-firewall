@@ -1,14 +1,16 @@
 # cn-firewall (`cn-fw`)
 
-基于 `nftables` 的轻量级中国大陆 IPv4 访问控制工具，支持 Ubuntu、Debian、CentOS、RHEL、Rocky Linux、AlmaLinux、Fedora 等主流 Linux 发行版。
+基于 `nftables` 的轻量级中国大陆 IPv4 访问控制工具，支持 Ubuntu、Debian、CentOS、RHEL、Rocky Linux、AlmaLinux、Fedora 等主流 Linux 发行版（兼容 Python 3.6+）。
 
 ## 功能特性
 
 - **一键开关大陆访问**：通过 `cn-fw block` / `cn-fw allow` 随时禁止或放行中国大陆 IPv4 访问，无需重新下载 IP 库，毫秒级生效。
+- **同时覆盖宿主机与 Docker 转发流量**：在 `table inet cn_firewall` 中同时挂载 `input` 和 `forward` 链（`priority -10`），可拦截访问宿主机及 Docker 映射端口的大陆 IPv4 新连接，且不破坏系统已有的 `ufw`、`firewalld`、`docker` 规则。
 - **大陆 IP 白名单**：支持添加和删除单个 IP 或 CIDR 网段（`cn-fw whitelist add/del`），白名单优先级高于拦截规则。
-- **不破坏现有防火墙**：使用独立的 `table inet cn_firewall`（`priority -10`），不会清空系统已有的 `ufw`、`firewalld`、`docker` 等规则。
-- **开机自启与持久化**：自动注册 `cn-firewall.service` systemd 服务，重启后自动保持拦截/放行状态及白名单。
-- **自动更新 IP 库**：通过 `cn-fw update` 从 `ipdeny.com` 拉取最新大陆 IPv4 聚合网段，更新后自动保留当前开关状态和白名单。
+- **开机自启与持久化**：自动注册 `cn-firewall.service` systemd 服务（在 `nftables.service` / `firewalld.service` / `ufw.service` 之后加载），重启后自动保持拦截/放行状态及白名单。
+- **一键更新 IP 库**：通过 `cn-fw update` 从 `ipdeny.com` 拉取最新大陆 IPv4 聚合网段，更新后自动保留当前开关状态和白名单（如需定时自动更新，可自行配置 `cron` 或 `systemd timer`）。
+
+> 注意：本工具仅处理 **IPv4** 流量；如服务器开启了 IPv6，请额外配置 IPv6 访问策略。
 
 ## 快速安装
 
@@ -21,8 +23,8 @@ sudo bash install.sh
 安装脚本会自动完成以下操作：
 1. 检测包管理器（`apt-get` / `dnf` / `yum` / `apk`），自动安装缺失的 `nftables`、`python3`、`curl`。
 2. 安装 `cn-fw` 与 `update-cn-firewall.sh` 到 `/usr/local/sbin/` 并软链至 `/usr/local/bin/cn-fw`。
-3. 配置 `cn-firewall.service` 开机自启。
-4. 拉取最新中国大陆 IPv4 列表并默认开启拦截模式（`block`）。
+3. 配置 `cn-firewall.service` 开机自启（非 systemd 环境会输出手动配置提示）。
+4. 拉取最新中国大陆 IPv4 列表并默认开启拦截模式（`block`）；如检测到当前 SSH 来源 IP 属于大陆且未加白名单，会打印告警提示避免断线后被锁。
 
 ## 使用说明
 

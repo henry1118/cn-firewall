@@ -28,7 +28,7 @@ install_deps() {
     elif command -v yum >/dev/null 2>&1; then
         yum install -y -q "${missing[@]}" ca-certificates
     elif command -v apk >/dev/null 2>&1; then
-        apk add --no-cache "${missing[@]}" ca-certificates
+        apk add --no-cache "${missing[@]}" bash ca-certificates
     else
         echo "Unsupported package manager. Please install: ${missing[*]}" >&2
         exit 1
@@ -51,7 +51,7 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     cat << 'EOF' > /etc/systemd/system/cn-firewall.service
 [Unit]
 Description=Mainland China IPv4 nftables firewall (cn-fw)
-After=network-pre.target
+After=local-fs.target network-pre.target nftables.service firewalld.service ufw.service
 Before=network.target
 
 [Service]
@@ -64,10 +64,49 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
     systemctl enable cn-firewall.service >/dev/null 2>&1 || true
+else
+    echo "Warning: systemd not detected; auto-start on boot was not configured." >&2
+    echo "Please add '/usr/local/sbin/cn-fw apply' to your init system (e.g. /etc/local.d/ on Alpine)." >&2
 fi
 
 /usr/local/sbin/update-cn-firewall.sh
 
 echo ""
 echo "Installation complete! Current status:"
-cn-fw status
+/usr/local/sbin/cn-fw status
+
+SSH_SRC_IP="${SSH_CONNECTION:-${SSH_CLIENT:-}}"
+SSH_SRC_IP="${SSH_SRC_IP%% *}"
+if [ -n "$SSH_SRC_IP" ] && [ "$(cat /etc/cn-firewall.mode 2>/dev/null || echo block)" = "block" ]; then
+    if python3 - "$SSH_SRC_IP" << 'PYEOF'
+import ipaddress, sys
+try:
+    ip = ipaddress.ip_address(sys.argv[1])
+    if ip.version != 4:
+        sys.exit(1)
+    with open("/etc/cn-firewall-whitelist.txt") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and ip in ipaddress.ip_network(line, strict=False):
+                sys.exit(1)
+    with open("/etc/cn-firewall-v4.txt") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and ip in ipaddress.ip_network(line, strict=False):
+                sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PYEOF
+    then
+        echo "" >&2
+        echo "==================================================================" >&2
+        echo "WARNING: Your current SSH IP ($SSH_SRC_IP) is in the Mainland China" >&2
+        echo "IPv4 blocklist and NOT in the whitelist!" >&2
+        echo "Your current session remains connected, but NEW SSH connections" >&2
+        echo "from this IP will be BLOCKED if you disconnect or reboot." >&2
+        echo "To whitelist your current IP now, run:" >&2
+        echo "  sudo /usr/local/sbin/cn-fw whitelist add $SSH_SRC_IP" >&2
+        echo "==================================================================" >&2
+    fi
+fi
